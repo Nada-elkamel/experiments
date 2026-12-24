@@ -184,6 +184,137 @@ extract_and_save_by_chunks(test_w, 'test', chunk_size=5000)
 
 Un recalcul indépendant d'un échantillon d'embeddings à partir de `encoder_ecg_only.keras` et des ondes brutes (`EchoNext_train_cleaned.npy`) donne un écart relatif de **0.023%** par rapport à `embeddings_train.npy` — cohérent avec une simple variation flottante GPU/CPU, et non avec un cache périmé ou une autre version de l'encodeur.
 
+# Phase 3 -cellule d'entrainement du GNN
+
+# Budget Grid Search : deux graines pour estimer la variabilité sans NaN.
+# Recherche courte ; le modèle sélectionné est ensuite réentraîné avec le budget complet.
+GS_EPOCHS = 18
+GS_PATIENCE = 3
+GS_EVAL_EVERY = 3
+FINAL_EPOCHS = 300
+FINAL_PATIENCE = 20
+MAX_ISOLATED_PCT = 15.0
+HARD_RATIO = 0.05
+MEDIUM_RATIO = 0.15
+EVAL_EVERY = 1  # évaluation à chaque époque pour le réentraînement final
+
+def new_model(fusion):
+    return LinkPredictionModel(EMB_DIM, TAB_DIM, hidden=32, out_dim=128, heads=4,
+                               dropout=0.10, fusion=fusion).to(device)
+
+def train_one_config(k, tau, mode="adaptive", seed=SEED, max_epochs=GS_EPOCHS,
+                     patience=GS_PATIENCE, save_path=None, verbose=False,
+                     eval_every=None):
+    set_seed(seed)
+    eval_every = max(1, int(EVAL_EVERY if eval_every is None else eval_every))
+    _, fusion, _ = mode_spec(mode)
+    art = prepare_config(k, tau, mode, seed)
+    train_e, train_a = torch_graph(art["train_mp_e"], art["train_mp_a"])
+    train_pos = art["train_pos_sup"].to(device)
+    train_neg = art["train_neg"].to(device)
+
+    model = new_model(fusion)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=1e-3)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=0.5, patience=2
+    )
+    criterion = nn.BCEWithLogitsLoss()
+
+    best_cls_auc = -np.inf
+    best_state, best_epoch, bad = None, 0, 0
+    history = {"epoch": [], "train_loss": [], "val_cls_auc": [],
+               "val_link_auc": [], "val_link_ap": []}
+
+    for epoch in range(1, max_epochs + 1):
+        model.train()
+        optimizer.zero_grad(set_to_none=True)
+        ztr = model(XE_TR, XT_TR, train_e, train_a)
+        pos_score = model.score_edges(ztr, train_pos)
+        neg_score = model.score_edges(ztr, train_neg)
+        scores = torch.cat([pos_score, neg_score])
+        labels = torch.cat([torch.ones_like(pos_score), torch.zeros_like(neg_score)])
+        loss = criterion(scores, labels)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+
+        if epoch % eval_every != 0 and epoch != max_epochs:
+            continue
+
+        ztr_eval, zval = encode_train_and_queries(
+            model, emb_val, X_tab_val, art["train_mp_e"], art["train_mp_a"],
+            art["val_ctx_e"], art["val_ctx_a"]
+        )
+        _, val_prob = fit_downstream_classifier(ztr_eval, zval, y_train)
+        val_cls_auc = float(roc_auc_score(y_val, val_prob))
+
+        history["epoch"].append(epoch)
+        history["train_loss"].append(float(loss.item()))
+        history["val_cls_auc"].append(val_cls_auc)
+        # Link AUC/AP sont calculées une seule fois après restauration du meilleur checkpoint.
+        history["val_link_auc"].append(None)
+        history["val_link_ap"].append(None)
+
+        scheduler.step(val_cls_auc)
+        improved = val_cls_auc > best_cls_auc + 1e-6
+        if improved:
+            best_cls_auc = val_cls_auc
+            best_epoch, bad = epoch, 0
+            best_state = copy.deepcopy(model.state_dict())
+        else:
+            bad += 1
+
+        if verbose and (epoch == 1 or epoch % max(10, eval_every) == 0 or improved):
+            print(f"Epoch {epoch:03d} | loss={loss.item():.4f} | Val cls AUC={val_cls_auc:.4f}")
+        if bad >= patience:
+            break
+
+    if best_state is None:
+        raise RuntimeError(f"Aucun checkpoint valide pour K={k}, tau={tau}, mode={mode}.")
+
+    # Diagnostic link prediction calculé une seule fois sur le meilleur checkpoint.
+    model.load_state_dict(best_state)
+    ztr_best, zval_best = encode_train_and_queries(
+        model, emb_val, X_tab_val, art["train_mp_e"], art["train_mp_a"],
+        art["val_ctx_e"], art["val_ctx_a"]
+    )
+    link = link_metrics(model, zval_best, ztr_best, art["val_pos_sup"], art["val_neg"])
+    best_link_auc, best_link_ap = float(link["link_auc"]), float(link["link_ap"])
+    if not (np.isfinite(best_link_auc) and np.isfinite(best_link_ap)):
+        raise RuntimeError(
+            f"Métriques link prediction non calculables pour K={k}, tau={tau}, seed={seed}. "
+            "Vérifier les arêtes positives/négatives de validation."
+        )
+
+    best_hist_idx = history["epoch"].index(best_epoch)
+    history["val_link_auc"][best_hist_idx] = best_link_auc
+    history["val_link_ap"][best_hist_idx] = best_link_ap
+
+    if save_path:
+        torch.save({"state_dict": best_state, "K": k, "tau": tau, "mode": mode, "seed": seed,
+                    "best_val_cls_auc": best_cls_auc, "best_val_link_auc": best_link_auc,
+                    "best_epoch": best_epoch}, save_path)
+
+    result = {
+        "K": int(k), "tau": float(tau), "mode": mode,
+        "val_classification_auc": float(best_cls_auc),
+        "val_link_auc": best_link_auc,
+        "val_link_ap": best_link_ap,
+        "best_epoch": int(best_epoch),
+        "n_train_positive": int(art["train_pos_sup"].shape[1]),
+        "n_val_positive": int(art["val_pos_sup"].shape[1]),
+        "n_train_context": int(art["train_mp_e"].shape[1] // 2),
+        "n_val_context": int(art["val_ctx_e"].shape[1]),
+    }
+    return result, history, art, model
+
+# entrainement du GNN
+
+FINAL_CKPT = os.path.join(OUTPUT_DIR, "best_transformerconv_phase3.pt")
+final_result, history, final_art, model = train_one_config(
+    BEST_K, BEST_TAU, mode="adaptive", seed=SEED, max_epochs=FINAL_EPOCHS,
+    patience=FINAL_PATIENCE, save_path=FINAL_CKPT, verbose=True
+)
 
 ## ✅ Récapitulatif final des contrôles de validation Etape 0
 
